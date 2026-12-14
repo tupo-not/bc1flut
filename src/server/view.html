@@ -74,7 +74,8 @@ bc1client --image picture.png --host bc1flut.drakohost.su --port 1337 --udp --lo
   <p>Connect to <code>/draw</code> on this web server to draw: send one text
      <code>PX x y RRGGBB</code> command or one binary BC1 header and payload per
      message. Use separate connections for PX and BC1 drawing. Draws are not
-     acknowledged, and this endpoint does not support queries.</p>
+     acknowledged. Send <code>SIZE</code> as a text message to discover canvas
+     dimensions; PX queries are not supported on this endpoint.</p>
   <p>Connect to <code>/changes</code> to receive live binary drawing notifications.
      Each message contains one or more five-byte records: one type byte
      (<code>01</code> for BC1 or <code>02</code> for PX), followed by x and y as

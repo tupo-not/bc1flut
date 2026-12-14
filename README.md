@@ -14,7 +14,9 @@ cargo build --release
 ./target/release/bc1client --loop picture.png
 ```
 
-Use `./target/release/bc1client --udp picture.png` to draw over UDP. Open
+Use `./target/release/bc1client --udp picture.png` to draw over UDP or
+`./target/release/bc1client --image picture.png ws://127.0.0.1:8080` to
+draw over WebSocket. Open
 http://127.0.0.1:8080/ to view the canvas. The browser receives frames over a
 persistent WebSocket connection without polling. It receives a full
 frame on connection and then block-aligned patches for changed drawing
@@ -66,8 +68,14 @@ Value options accept `--name value` or `--name=value`. Run
 `bc1client --help` for the full list. Positional and named options may be
 mixed, but the same setting cannot be provided twice.
 
-Defaults are `127.0.0.1 1337 0 0 100`. The client always uses TCP for `SIZE`
-discovery, even in UDP mode. It encodes once and sends the image once by default.
+Defaults are `127.0.0.1 1337 0 0 100`. A plain host uses TCP for `SIZE`
+discovery and TCP or, with `--udp`, UDP for drawing. A `ws://HOST[:PORT]` URL,
+given as `--host` or a positional argument, selects WebSocket for both `SIZE`
+discovery and drawing. The URL port defaults to 80; specify the server's HTTP
+port if different, for example `ws://127.0.0.1:8080`. The client connects to
+`/draw`; an explicit `/draw` path is also accepted. WebSocket URLs cannot be
+combined with `--udp` or `--port`. The client supports unencrypted `ws://`,
+not `wss://`. It encodes once and sends the image once by default.
 Use `--loop` to resend it until interrupted with Ctrl-C.
 `--batch-blocks N` groups up to N horizontally adjacent blocks into each
 command (1–128, default 16); batches never cross image block rows. In UDP mode,
@@ -154,7 +162,8 @@ either old format must be updated.
 per WebSocket message: a **binary** message contains one complete nine-byte
 BC1 header and its payload, while a **text** message contains
 `PX x y RRGGBB` (a trailing newline is optional). Text messages only support
-PX drawing, not SIZE or PX queries. Messages are not acknowledged. As on TCP,
+PX drawing, or the text command `SIZE` which returns `SIZE width height\n`;
+PX queries are not supported. Drawing messages are not acknowledged. As on TCP,
 each connection must use either BC1 or PX drawing, not both; an invalid
 message closes it with code 1008. WebSocket fragmentation is supported.
 

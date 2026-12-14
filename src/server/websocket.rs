@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-type MessageHandler = Box<dyn FnMut(u8, &[u8]) -> io::Result<()> + Send>;
+type MessageHandler = Box<dyn FnMut(u8, &[u8]) -> io::Result<Option<(u8, Vec<u8>)>> + Send>;
 
 fn send_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> io::Result<()> {
     let mut header = vec![0x80 | opcode];
@@ -114,7 +114,11 @@ fn read_controls(
                         buffer.extend_from_slice(&data);
                         if fin {
                             let kind = *original;
-                            handler.as_mut().unwrap()(kind, buffer)?;
+                            if let Some((opcode, response)) =
+                                handler.as_mut().unwrap()(kind, buffer)?
+                            {
+                                send_frame(&mut writer.lock().unwrap(), opcode, &response)?;
+                            }
                             fragmented = None;
                         }
                     } else {
@@ -125,7 +129,11 @@ fn read_controls(
                             ));
                         }
                         if fin {
-                            handler.as_mut().unwrap()(opcode, &data)?;
+                            if let Some((opcode, response)) =
+                                handler.as_mut().unwrap()(opcode, &data)?
+                            {
+                                send_frame(&mut writer.lock().unwrap(), opcode, &response)?;
+                            }
                         } else {
                             fragmented = Some((opcode, data));
                         }

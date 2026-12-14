@@ -10,8 +10,8 @@ Usage: bc1client [OPTIONS] [image.png [host [port [x [y [interval_ms]]]]]
 
 Options:
   --image PATH       PNG image to send
-  --host HOST        Server host (default: 127.0.0.1)
-  --port PORT        Server port (default: 1337)
+  --host HOST        TCP/UDP host or ws://HOST[:PORT] (default: 127.0.0.1)
+  --port PORT        TCP/UDP server port (default: 1337)
   --x X              Horizontal position, multiple of 4 (default: 0)
   --y Y              Vertical position, multiple of 4 (default: 0)
   --interval-ms MS   Delay between image sends when looping (default: 100)
@@ -37,9 +37,64 @@ struct Options {
     batch_blocks: u32,
     send_delay: Duration,
     udp: bool,
+    ws_target: Option<WebSocketTarget>,
     resize: Option<(u32, u32)>,
     fit: bool,
     repeat: bool,
+}
+
+#[derive(Debug)]
+struct WebSocketTarget {
+    host: String,
+    port: u16,
+    url: String,
+}
+
+fn websocket_target(input: &str) -> Result<Option<WebSocketTarget>, String> {
+    if !input.starts_with("ws://") {
+        if input.contains("://") {
+            return Err("only ws:// URLs are supported".into());
+        }
+        return Ok(None);
+    }
+    let uri: tungstenite::http::Uri = input.parse().map_err(|_| "invalid WebSocket URL")?;
+    let authority = uri.authority().ok_or("WebSocket URL needs a host")?;
+    if authority.as_str().contains('@') || authority.host().is_empty() {
+        return Err("invalid WebSocket host".into());
+    }
+    if uri.query().is_some() || !matches!(uri.path(), "" | "/" | "/draw") {
+        return Err("WebSocket URL path must be / or /draw, without a query".into());
+    }
+    let raw_authority = authority.as_str();
+    let port_text = if raw_authority.starts_with('[') {
+        let (_, suffix) = raw_authority
+            .split_once(']')
+            .ok_or("invalid WebSocket host")?;
+        if suffix.is_empty() {
+            None
+        } else {
+            Some(suffix.strip_prefix(':').ok_or("invalid WebSocket port")?)
+        }
+    } else {
+        raw_authority.split_once(':').map(|(_, port)| port)
+    };
+    let port = match port_text {
+        Some(p) => p.parse::<u16>().map_err(|_| "invalid WebSocket port")?,
+        None => 80,
+    };
+    if port == 0 {
+        return Err("WebSocket port must be nonzero".into());
+    }
+    let host = authority
+        .host()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    Ok(Some(WebSocketTarget {
+        host,
+        port,
+        url: format!("ws://{authority}/draw"),
+    }))
 }
 
 fn parse_options(args: impl IntoIterator<Item = String>) -> Result<Option<Options>, String> {
@@ -100,6 +155,15 @@ fn parse_options(args: impl IntoIterator<Item = String>) -> Result<Option<Option
             positional.push(arg);
         }
     }
+    if let Some(index) = positional
+        .iter()
+        .position(|s| s.starts_with("ws://") || s.starts_with("wss://"))
+    {
+        let url = positional.remove(index);
+        if named[1].replace(url).is_some() {
+            return Err("WebSocket URL duplicates --host".into());
+        }
+    }
     if positional.len() > 6 {
         return Err("too many positional arguments".into());
     }
@@ -114,6 +178,13 @@ fn parse_options(args: impl IntoIterator<Item = String>) -> Result<Option<Option
     let [image, host, port, x, y, interval, batch_blocks, send_delay, resize] = named;
     let image = image.ok_or("missing image; use --image PATH or provide a positional image")?;
     let host = host.unwrap_or_else(|| "127.0.0.1".into());
+    let ws_target = websocket_target(&host)?;
+    if ws_target.is_some() && udp {
+        return Err("--udp cannot be used with a WebSocket URL".into());
+    }
+    if ws_target.is_some() && port.is_some() {
+        return Err("specify the WebSocket port in the URL, not --port".into());
+    }
     let port: u16 = port
         .as_deref()
         .unwrap_or("1337")
@@ -176,6 +247,7 @@ fn parse_options(args: impl IntoIterator<Item = String>) -> Result<Option<Option
         batch_blocks,
         send_delay,
         udp,
+        ws_target,
         resize,
         fit,
         repeat,
@@ -260,6 +332,35 @@ fn encode_messages(image: &image::RgbImage, x: u32, y: u32, batch_blocks: u32) -
     messages
 }
 
+enum Transport {
+    Tcp(TcpStream),
+    Udp(UdpSocket),
+    WebSocket(Box<tungstenite::WebSocket<TcpStream>>),
+}
+impl Transport {
+    fn send(&mut self, message: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+        match self {
+            Self::Tcp(stream) => stream.write_all(message)?,
+            Self::Udp(socket) => {
+                if socket.send(message)? != message.len() {
+                    return Err("partial UDP send".into());
+                }
+            }
+            Self::WebSocket(socket) => {
+                socket.send(tungstenite::Message::Binary(message.to_vec().into()))?
+            }
+        }
+        Ok(())
+    }
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Tcp(_) => "TCP",
+            Self::Udp(_) => "UDP",
+            Self::WebSocket(_) => "WebSocket",
+        }
+    }
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let Some(Options {
         image,
@@ -271,6 +372,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         batch_blocks,
         send_delay,
         udp,
+        ws_target,
         resize,
         fit,
         repeat,
@@ -284,12 +386,42 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if width == 0 || height == 0 {
         return Err("empty image".into());
     }
-    let mut tcp = TcpStream::connect((host.as_str(), port))?;
-    tcp.set_read_timeout(Some(Duration::from_secs(30)))?;
-    tcp.set_nodelay(true)?;
-    tcp.write_all(b"SIZE\n")?;
-    let mut response = String::new();
-    BufReader::new(tcp.try_clone()?).read_line(&mut response)?;
+    let (mut transport, response) = if let Some(target) = ws_target {
+        let stream = TcpStream::connect((target.host.as_str(), target.port))?;
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        let (mut socket, _) = tungstenite::client(target.url, stream)?;
+        socket.send(tungstenite::Message::Text("SIZE\n".into()))?;
+        let response = loop {
+            match socket.read()? {
+                tungstenite::Message::Text(text) => break text.to_string(),
+                tungstenite::Message::Ping(_) => socket.flush()?,
+                tungstenite::Message::Pong(_) => {}
+                _ => return Err("invalid WebSocket SIZE response".into()),
+            }
+        };
+        (Transport::WebSocket(Box::new(socket)), response)
+    } else {
+        let mut tcp = TcpStream::connect((host.as_str(), port))?;
+        tcp.set_read_timeout(Some(Duration::from_secs(30)))?;
+        tcp.set_nodelay(true)?;
+        tcp.write_all(b"SIZE\n")?;
+        let mut response = String::new();
+        BufReader::new(tcp.try_clone()?).read_line(&mut response)?;
+        let transport = if udp {
+            let remote = tcp.peer_addr()?;
+            let socket = UdpSocket::bind(if remote.is_ipv4() {
+                "0.0.0.0:0"
+            } else {
+                "[::]:0"
+            })?;
+            socket.connect(remote)?;
+            Transport::Udp(socket)
+        } else {
+            Transport::Tcp(tcp)
+        };
+        (transport, response)
+    };
     let fields: Vec<_> = response.split_whitespace().collect();
     if fields.len() != 3 || fields[0] != "SIZE" {
         return Err("invalid SIZE response".into());
@@ -312,22 +444,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let available_height = (ch - y as u64).min(u32::MAX as u64 - 3) as u32;
     let image = prepare_image(image, resize, fit, available_width, available_height);
     let messages = encode_messages(&image, x, y, batch_blocks);
-    let socket = if udp {
-        let remote = tcp.peer_addr()?;
-        let socket = UdpSocket::bind(if remote.is_ipv4() {
-            "0.0.0.0:0"
-        } else {
-            "[::]:0"
-        })?;
-        socket.connect(remote)?;
-        Some(socket)
-    } else {
-        None
-    };
     eprintln!(
         "Sending {} commands over {}{}.",
         messages.len(),
-        if udp { "UDP" } else { "TCP" },
+        transport.name(),
         if repeat {
             " repeatedly; Ctrl-C to stop"
         } else {
@@ -339,15 +459,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if index > 0 && !send_delay.is_zero() {
                 thread::sleep(send_delay);
             }
-            if let Some(socket) = &socket {
-                if socket.send(message)? != message.len() {
-                    return Err("partial UDP send".into());
-                }
-            } else {
-                tcp.write_all(message)?;
-            }
+            transport.send(message)?;
         }
         if !repeat {
+            if let Transport::WebSocket(socket) = &mut transport {
+                socket.close(None)?;
+            }
             return Ok(());
         }
         thread::sleep(Duration::from_millis(interval));
@@ -412,7 +529,22 @@ mod tests {
         );
         assert_eq!(o.batch_blocks, 16);
         assert!(!o.repeat);
+        assert!(o.ws_target.is_none());
         assert!(parse(&["picture.png", "--loop"]).unwrap().unwrap().repeat);
+        let o = parse(&["--image", "picture.png", "ws://example.org:9000"])
+            .unwrap()
+            .unwrap();
+        let target = o.ws_target.unwrap();
+        assert_eq!(
+            (target.host.as_str(), target.port, target.url.as_str()),
+            ("example.org", 9000, "ws://example.org:9000/draw")
+        );
+        let target = parse(&["picture.png", "--host", "ws://[::1]"])
+            .unwrap()
+            .unwrap()
+            .ws_target
+            .unwrap();
+        assert_eq!((target.host.as_str(), target.port), ("::1", 80));
     }
     #[test]
     fn invalid_options() {
@@ -422,6 +554,13 @@ mod tests {
         assert!(parse(&["a.png", "--image", "b.png"]).is_err());
         assert!(parse(&["a.png", "--host", "x", "--host", "y"]).is_err());
         assert!(parse(&["a.png", "--bad"]).is_err());
+        assert!(parse(&["a.png", "--udp", "--host", "ws://example.org"]).is_err());
+        assert!(parse(&["a.png", "--host", "ws://example.org", "--port", "9"]).is_err());
+        assert!(parse(&["a.png", "--host", "ws://example.org:0"]).is_err());
+        assert!(parse(&["a.png", "--host", "ws://example.org:99999"]).is_err());
+        assert!(parse(&["a.png", "--host", "ws://example.org/other"]).is_err());
+        assert!(parse(&["a.png", "--host", "wss://example.org"]).is_err());
+        assert!(parse(&["a.png", "--ws"]).is_err());
         assert!(parse(&["a.png", "--batch-blocks", "0"]).is_err());
         assert!(parse(&["a.png", "--batch-blocks", "129"]).is_err());
         assert!(parse(&["a.png", "--send-delay-ms", "-1"]).is_err());

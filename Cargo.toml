@@ -11,6 +11,7 @@ exclude = ["/bc1client", "/Pixelpings.html", "**/__pycache__/**", "*.pyc"]
 image = { version = "0.25", default-features = false, features = ["png"] }
 base64 = "0.22"
 sha1 = "0.10"
+tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 
 [[bin]]
 name = "bc1flut"

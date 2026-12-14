@@ -244,6 +244,11 @@ fn change_feed_reports_each_block_and_pixel() {
     drop(stream);
     let (mut ws, mut ws_reader) = open_websocket(http, "/changes");
     let (mut bc1, mut bc1_reader) = open_websocket(http, "/draw");
+    send_ws(&mut bc1, 1, true, b"SIZE");
+    assert_eq!(
+        websocket_frame(&mut bc1_reader),
+        (1, b"SIZE 32 8\n".to_vec())
+    );
     // An unchanged block is still an accepted drawing request.
     let command = bc1_message(0, 4, 8, 4, &[0; 16]);
     send_ws(&mut bc1, 2, false, &command[..5]);
@@ -261,6 +266,11 @@ fn change_feed_reports_each_block_and_pixel() {
     assert_eq!(records.len(), 80);
     assert_eq!(&records[..5], &[1, 0, 0, 0, 0]);
     assert_eq!(&records[75..], &[1, 0, 28, 0, 4]);
+    send_ws(&mut bc1, 1, true, b"SIZE\n");
+    assert_eq!(
+        websocket_frame(&mut bc1_reader),
+        (1, b"SIZE 32 8\n".to_vec())
+    );
     let (mut px, mut px_reader) = open_websocket(http, "/draw");
     send_ws(&mut px, 1, true, b"PX 3 2 123456");
     assert_eq!(websocket_frame(&mut ws_reader), (2, vec![2, 0, 3, 0, 2]));
@@ -461,7 +471,7 @@ fn server_tcp_udp_http() {
     image::RgbImage::from_pixel(7, 3, image::Rgb([255, 0, 0]))
         .save(&path)
         .unwrap();
-    for mode in ["tcp", "udp"] {
+    for mode in ["tcp", "udp", "ws"] {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_bc1client"));
         if mode == "udp" {
             cmd.arg("--udp").arg("--image").arg(&path).args([
@@ -475,6 +485,15 @@ fn server_tcp_udp_http() {
                 "0",
                 "--interval-ms",
                 "20",
+                "--batch-blocks",
+                "2",
+                "--send-delay-ms",
+                "1",
+            ]);
+        } else if mode == "ws" {
+            cmd.arg("--image").arg(&path).args([
+                "--host",
+                &format!("ws://127.0.0.1:{http}"),
                 "--batch-blocks",
                 "2",
                 "--send-delay-ms",
@@ -548,53 +567,71 @@ fn server_tcp_udp_http() {
         thread::sleep(Duration::from_millis(10));
     }
     drop(clipped);
-    let mut oneshot = Command::new(env!("CARGO_BIN_EXE_bc1client"))
-        .arg("--image")
-        .arg(&path)
-        .args(["--port", &port.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Some(status) = oneshot.try_wait().unwrap() {
-            assert!(status.success());
-            break;
+    for mode in ["tcp", "ws"] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_bc1client"));
+        command.arg("--image").arg(&path);
+        if mode == "ws" {
+            command.arg(format!("ws://127.0.0.1:{http}"));
+        } else {
+            command.args(["--port", &port.to_string()]);
         }
-        if Instant::now() >= deadline {
-            let _ = oneshot.kill();
-            let _ = oneshot.wait();
-            panic!("one-shot client did not exit");
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    let looping = Server(
-        Command::new(env!("CARGO_BIN_EXE_bc1client"))
-            .arg("--image")
-            .arg(&path)
-            .args(["--port", &port.to_string(), "--loop", "--interval-ms", "20"])
+        let mut oneshot = command
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .unwrap(),
-    );
-    for _ in 0..2 {
-        tcp.write_all(&bc1_message(0, 0, 4, 4, &[0; 8])).unwrap();
-        tcp.write_all(b"SIZE\n").unwrap();
-        line.clear();
-        reader.read_line(&mut line).unwrap();
-        assert_eq!(line, "SIZE 8 8\n");
+            .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            tcp.write_all(b"PX 0 0\n").unwrap();
-            if read_pixel(&mut reader, 0, 0) == [255, 0, 0] {
+            if let Some(status) = oneshot.try_wait().unwrap() {
+                assert!(status.success(), "{mode} one-shot failed");
                 break;
             }
-            assert!(Instant::now() < deadline, "looping client did not redraw");
+            if Instant::now() >= deadline {
+                let _ = oneshot.kill();
+                let _ = oneshot.wait();
+                panic!("{mode} one-shot client did not exit");
+            }
             thread::sleep(Duration::from_millis(10));
         }
     }
-    drop(looping);
+    for mode in ["tcp", "ws"] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_bc1client"));
+        command
+            .arg("--image")
+            .arg(&path)
+            .args(["--loop", "--interval-ms", "20"]);
+        if mode == "ws" {
+            command.args(["--host", &format!("ws://127.0.0.1:{http}/draw")]);
+        } else {
+            command.args(["--port", &port.to_string()]);
+        }
+        let looping = Server(
+            command
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        for _ in 0..2 {
+            tcp.write_all(&bc1_message(0, 0, 4, 4, &[0; 8])).unwrap();
+            tcp.write_all(b"SIZE\n").unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, "SIZE 8 8\n");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                tcp.write_all(b"PX 0 0\n").unwrap();
+                if read_pixel(&mut reader, 0, 0) == [255, 0, 0] {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{mode} looping client did not redraw"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        drop(looping);
+    }
     std::fs::remove_file(path).unwrap();
 }
