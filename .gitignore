@@ -1,0 +1,5 @@
+/target/
+/bc1client
+__pycache__/
+*.py[cod]
+/Pixelpings.html

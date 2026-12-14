@@ -1,0 +1,21 @@
+[package]
+name = "bc1flut"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "A Pixelflut-style canvas with BC1 drawing and a live web viewer"
+license = "GPL-3.0-or-later"
+exclude = ["/bc1client", "/Pixelpings.html", "**/__pycache__/**", "*.pyc"]
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+base64 = "0.22"
+sha1 = "0.10"
+
+[[bin]]
+name = "bc1flut"
+path = "src/server/main.rs"
+
+[[bin]]
+name = "bc1client"
+path = "src/client/main.rs"

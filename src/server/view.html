@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta charset="utf-8">
+<title>BC1flut</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #161b1a; color: #dbece1; font: 16px system-ui, sans-serif; }
+  main { max-width: 1100px; margin: auto; padding: 1rem; }
+  h1 { margin: .2rem 0 1rem; }
+  .bar, .stats { display: flex; align-items: center; flex-wrap: wrap; gap: .6rem; padding: .7rem; background: #26342e; }
+  .bar strong { margin-right: auto; }
+  button { color: inherit; background: #344b3f; border: 1px solid #6b917a; border-radius: 4px; padding: .35rem .8rem; cursor: pointer; font: inherit; }
+  button:hover, button:focus-visible { background: #496653; }
+  #stage { position: relative; width: 100%; height: clamp(240px, 65vh, 700px); overflow: hidden; background: #080b09; touch-action: none; cursor: grab; }
+  #stage.dragging { cursor: grabbing; }
+  #canvas { position: absolute; image-rendering: pixelated; max-width: none; transform-origin: 0 0; }
+  .hint { color: #a8bdb0; font-size: .85rem; margin: .6rem 0; }
+  .stats { font-size: .9rem; }
+  .guide { margin-top: 1.5rem; padding: 1rem; border: 1px solid #526b5b; background: #202b25; line-height: 1.55; }
+  .guide h2 { margin-top: 0; }
+  code, pre { font-family: ui-monospace, monospace; }
+  code { color: #bdeec9; overflow-wrap: anywhere; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: .75rem; background: #101813; }
+  .guide li { margin-bottom: .5rem; }
+</style>
+</head>
+<body><main>
+<h1>BC1flut</h1>
+<div class="bar">
+  <strong>Live canvas</strong>
+  <div role="group" aria-label="Canvas zoom">
+    <button id="zoom-in" type="button" aria-label="Zoom in">+</button>
+    <button id="zoom-out" type="button" aria-label="Zoom out">−</button>
+    <button id="zoom-fit" type="button">Fit</button>
+  </div>
+</div>
+<div id="stage" aria-label="Live canvas. Drag to pan; use the zoom controls.">
+  <canvas id="canvas"></canvas>
+</div>
+<p class="hint">Drag to pan · Use +/− or Ctrl + mouse wheel to zoom · Fit shows the whole canvas</p>
+<div id="stats" class="stats" aria-live="polite">Connecting…</div>
+
+<section class="guide" aria-labelledby="how-title">
+  <h2 id="how-title">HOW IT WORKS</h2>
+  <p>BC1flut is a shared canvas: anyone with access to the drawing server can send updates.
+     Coordinates are decimal pixels from the top-left corner. Discover the current dimensions with <code>SIZE</code>.
+     The drawing port for this server is <code>1337</code>.</p>
+  <h3>Draw one exact pixel (TCP)</h3>
+  <p>Send a newline-terminated <code>PX x y RRGGBB</code> command. For example, paint pixel (10, 10) red:</p>
+  <pre>printf 'PX 10 10 FF0000\n' | nc bc1flut.drakohost.su 1337</pre>
+  <h3>Draw images with BC1</h3>
+  <p>BC1 compresses each 4×4-pixel block into 8 bytes. Each drawing command starts with
+     a 9-byte binary header: opcode <code>01</code>, then <code>x</code>, <code>y</code>,
+     <code>width</code>, and <code>height</code> as unsigned 16-bit big-endian integers,
+     followed immediately by the binary blocks in row-major order.
+     Coordinates and dimensions must be multiples of four. BC1 is lossy and replaces whole blocks.</p>
+  <pre>bc1client --image picture.png --host bc1flut.drakohost.su --port 1337
+bc1client --image picture.png --host bc1flut.drakohost.su --port 1337 --udp --loop</pre>
+  <p>The image client sends once by default. Use <code>--loop</code> to repeat,
+     <code>--fit</code> to shrink the image to fit, and <code>--batch-blocks 128</code> to send up to 128 adjacent blocks per command.
+     UDP drawing is best-effort; it may lose or reorder datagrams. Even with UDP, the client uses TCP for <code>SIZE</code>.</p>
+  <h3>Read and share</h3>
+  <ul>
+    <li><code>PX x y</code> returns <code>PX x y RRGGBB</code>; <code>PX x y size</code>
+        queries a square and returns one ASCII line per pixel, left to right and top to bottom.</li>
+    <li>Use separate TCP connections for BC1 and PX drawing. <code>SIZE</code> and read-only queries work on either connection.</li>
+    <li>The live view decodes BC1 over WebSocket; blocks with PX edits include exact RGB overrides.
+        VNC is also available as a read-only view.</li>
+    <li>No authentication or rate limiting is provided. Use only on trusted networks or behind a secure tunnel.</li>
+  </ul>
+  <h3>WebSocket APIs</h3>
+  <p>Connect to <code>/draw</code> on this web server to draw: send one text
+     <code>PX x y RRGGBB</code> command or one binary BC1 header and payload per
+     message. Use separate connections for PX and BC1 drawing. Draws are not
+     acknowledged, and this endpoint does not support queries.</p>
+  <p>Connect to <code>/changes</code> to receive live binary drawing notifications.
+     Each message contains one or more five-byte records: one type byte
+     (<code>01</code> for BC1 or <code>02</code> for PX), followed by x and y as
+     unsigned 16-bit big-endian integers. BC1 coordinates identify a block's
+     top-left pixel. This feed has no snapshot or replay; reconnect and
+     resynchronize if disconnected.</p>
+</section>
+</main>
+<script>
+const canvas=document.getElementById('canvas'), ctx=canvas.getContext('2d');
+const stage=document.getElementById('stage'), stats=document.getElementById('stats');
+let scale=1, offsetX=0, offsetY=0, fitted=true, ready=false, drag=null;
+function renderView(){
+  canvas.style.width=`${canvas.width*scale}px`;
+  canvas.style.height=`${canvas.height*scale}px`;
+  canvas.style.transform=`translate(${offsetX}px,${offsetY}px)`;
+}
+function fitView(){
+  if(!ready)return;
+  scale=Math.min(stage.clientWidth/canvas.width,stage.clientHeight/canvas.height);
+  offsetX=(stage.clientWidth-canvas.width*scale)/2;
+  offsetY=(stage.clientHeight-canvas.height*scale)/2;
+  fitted=true;renderView();
+}
+function zoom(factor,x=stage.clientWidth/2,y=stage.clientHeight/2){
+  if(!ready)return;
+  const fit=Math.min(stage.clientWidth/canvas.width,stage.clientHeight/canvas.height);
+  const next=Math.max(fit/4,Math.min(Math.max(64,fit*4),scale*factor));
+  offsetX=x-(x-offsetX)*next/scale;
+  offsetY=y-(y-offsetY)*next/scale;
+  scale=next;fitted=false;renderView();
+}
+document.getElementById('zoom-in').addEventListener('click',()=>zoom(1.5));
+document.getElementById('zoom-out').addEventListener('click',()=>zoom(1/1.5));
+document.getElementById('zoom-fit').addEventListener('click',fitView);
+stage.addEventListener('wheel',event=>{
+  if(!event.ctrlKey)return;
+  event.preventDefault();
+  const rect=stage.getBoundingClientRect();
+  zoom(event.deltaY<0?1.2:1/1.2,event.clientX-rect.left,event.clientY-rect.top);
+},{passive:false});
+stage.addEventListener('pointerdown',event=>{
+  if(drag || (event.pointerType==='mouse' && event.button!==0))return;
+  drag={id:event.pointerId,x:event.clientX,y:event.clientY};
+  stage.setPointerCapture(event.pointerId);stage.classList.add('dragging');
+});
+stage.addEventListener('pointermove',event=>{
+  if(!drag || event.pointerId!==drag.id)return;
+  offsetX+=event.clientX-drag.x;offsetY+=event.clientY-drag.y;
+  drag.x=event.clientX;drag.y=event.clientY;fitted=false;renderView();
+});
+function endDrag(event){
+  if(drag && event.pointerId===drag.id){drag=null;stage.classList.remove('dragging')}
+}
+stage.addEventListener('pointerup',endDrag);
+stage.addEventListener('pointercancel',endDrag);
+stage.addEventListener('lostpointercapture',endDrag);
+new ResizeObserver(()=>{if(fitted)fitView()}).observe(stage);
+let socket;
+function drawPatch(data){
+ const view=new DataView(data);
+ if(data.byteLength<28)throw new Error('Incomplete canvas patch');
+ const cw=view.getUint32(0),ch=view.getUint32(4),x=view.getUint32(8),y=view.getUint32(12);
+ const width=view.getUint32(16),height=view.getUint32(20);
+ if(!width||!height||width%4||height%4||x%4||y%4||x+width>cw||y+height>ch)
+   throw new Error('Invalid canvas patch');
+ const columns=width/4, count=columns*(height/4), end=24+count*8;
+ if(end+4>data.byteLength)throw new Error('Incomplete BC1 data');
+ const overrides=view.getUint32(end);
+ if(end+4+overrides*52!==data.byteLength)throw new Error('Invalid RGB overrides');
+ const image=ctx.createImageData(width,height), dst=image.data;
+ function color(c){const r=(c>>11)&31,g=(c>>5)&63,b=c&31;
+   return [(r<<3)|(r>>2),(g<<2)|(g>>4),(b<<3)|(b>>2)]}
+ function pixel(index,p,colors){
+   const bx=index%columns,by=Math.floor(index/columns);
+   const i=((by*4+Math.floor(p/4))*width+bx*4+p%4)*4;
+   dst[i]=colors[0];dst[i+1]=colors[1];dst[i+2]=colors[2];dst[i+3]=255;
+ }
+ for(let i=0;i<count;i++){
+   const offset=24+i*8,c0=view.getUint16(offset,true),c1=view.getUint16(offset+2,true);
+   const a=color(c0),b=color(c1),palette=[a,b,[0,0,0],[0,0,0]];
+   for(let c=0;c<3;c++){
+     if(c0>c1){palette[2][c]=Math.floor((2*a[c]+b[c])/3);palette[3][c]=Math.floor((a[c]+2*b[c])/3)}
+     else palette[2][c]=Math.floor((a[c]+b[c])/2);
+   }
+   const indices=view.getUint32(offset+4,true);
+   for(let p=0;p<16;p++)pixel(i,p,palette[(indices>>>(p*2))&3]);
+ }
+ for(let i=0;i<overrides;i++){
+   const offset=end+4+i*52,index=view.getUint32(offset);
+   if(index>=count)throw new Error('Invalid RGB block index');
+   for(let p=0;p<16;p++)pixel(index,p,[view.getUint8(offset+4+p*3),view.getUint8(offset+5+p*3),view.getUint8(offset+6+p*3)]);
+ }
+ if(!ready||canvas.width!==cw||canvas.height!==ch){canvas.width=cw;canvas.height=ch;ready=true;fitView()}
+ ctx.putImageData(image,x,y);
+}
+function connect(){
+ socket=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');
+ socket.binaryType='arraybuffer';
+ socket.onmessage=event=>{
+   if(typeof event.data==='string'){
+     const s=JSON.parse(event.data);
+     stats.textContent=`BC1 blocks/s: ${s.blocks_per_second.toFixed(1)} | Connections: ${s.connections} | Pixels painted: ${s.painted_pixels.toLocaleString()}`;
+     return;
+   }
+   try{drawPatch(event.data)}catch(error){console.error(error);socket.close();location.reload()}
+ };
+ socket.onclose=()=>{stats.textContent='Disconnected; reconnecting…';setTimeout(connect,1000)};
+}
+connect();
+</script></body></html>

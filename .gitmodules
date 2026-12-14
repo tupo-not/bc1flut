@@ -1,0 +1,3 @@
+[submodule "refs/bc7enc"]
+	path = refs/bc7enc
+	url = https://github.com/richgel999/bc7enc
